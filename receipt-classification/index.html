@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>收据自动分类 - Helios AI 助手</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <h1>收据自动分类</h1>
+      <p class="subtitle">上传收据/发票，自动识别并推荐费用类型，确认后写入 Helios 或生成预填清单</p>
+    </header>
+
+    <main class="main">
+      <!-- 上传区 -->
+      <section class="section upload-section">
+        <h2>1. 上传收据或发票</h2>
+        <div class="upload-zone" id="uploadZone">
+          <input type="file" id="fileInput" accept="image/*" multiple hidden />
+          <div class="upload-placeholder" id="uploadPlaceholder">
+            <span class="upload-icon">📷</span>
+            <p>点击、拖拽或<strong>粘贴</strong>图片到此处</p>
+            <p class="upload-hint">支持 jpg、png，放入图片后自动调用百度 OCR 识别</p>
+          </div>
+        </div>
+        <div class="preview-list" id="previewList"></div>
+        <p class="upload-count hidden" id="uploadCount"></p>
+        <p class="ocr-status" id="ocrStatus"></p>
+      </section>
+
+      <!-- 识别结果与费用类型 -->
+      <section class="section result-section hidden" id="resultSection">
+        <h2>2. 识别结果与费用类型 <span class="result-count hidden" id="resultCount"></span></h2>
+        <div class="result-cards" id="resultCards"></div>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" id="btnConfirm">确认并提交</button>
+          <button type="button" class="btn btn-secondary" id="btnExport">生成预填清单</button>
+        </div>
+      </section>
+
+      <!-- 预填清单预览 -->
+      <section class="section export-section hidden" id="exportSection">
+        <h2>预填清单</h2>
+        <p class="export-hint">可复制下方内容到 Excel 或通过 Helios 导入功能提交。</p>
+        <pre class="export-content" id="exportContent"></pre>
+        <button type="button" class="btn btn-secondary" id="btnCopy">复制到剪贴板</button>
+      </section>
+    </main>
+
+    <footer class="footer">
+      Helios AI 助手 · 收据自动分类 · 业务语言映射至 Helios 费用类型
+    </footer>
+  </div>
+  <!-- 使用百度 OCR：请求本机服务（先运行 node server.js 或 python server_ocr.py） -->
+  <script>
+    window.OCR_API_BASE = window.OCR_API_BASE || "http://localhost:3000";
+  </script>
+  <script src="app.js"></script>
+</body>
+</html>
