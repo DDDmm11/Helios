@@ -1,499 +1,699 @@
 /**
- * 收据自动分类 - Helios AI 助手
- * 流程：上传图片 → OCR 识别（Tesseract.js + 发票解析）→ 费用类型推荐 → 用户确认/修改 → 写入 Helios 或生成预填清单
- * 支持多张图片批量识别。
+ * 点云小球标定应用
+ * - PLY 点云加载与 3D 渲染 (Three.js)
+ * - 360° 旋转 / 平移 / 缩放 (OrbitControls)
+ * - 点选获取空间坐标 (Raycasting)
+ * - 标定模式：按顺序选 4 个点
+ * - 导出 JSON (ball_roi_ring.json 格式)
  */
-
 (function () {
   'use strict';
 
-  const TESSERACT_LANGS = 'chi_sim+eng';
-  const OCR_TIMEOUT_MS = 10000; // 单张图片 OCR 超时时间（毫秒）
+  // ─── State ────────────────────────────────────────────────────────
+  const state = {
+    fileName: '',
+    filePath: '',
+    calibrationMode: false,
+    calibrationPoints: [null, null, null, null],
+    currentCalibIndex: 0,
+    pointCloud: null,
+    geometry: null,
+    lastClickedCoord: null,
+    markers: [],
+    markerLabels: [],
+  };
 
-  // 业务语言 → Helios 费用类型 映射表（与 PRD FR-08 一致）
-  const EXPENSE_TYPE_MAP = [
-    { business: '出差', helios: '差旅费', keywords: ['差旅', '机票', '火车', '酒店', '住宿'] },
-    { business: '招待', helios: '业务招待费', keywords: ['餐饮', '请客', '招待', '吃饭', '宴请', '餐费', '餐'] },
-    { business: '办公用品', helios: '办公费', keywords: ['办公', '文具', '耗材', '打印'] },
-    { business: '交通', helios: '市内交通费', keywords: ['出租车', '滴滴', '地铁', '公交', '加油'] },
-    { business: '通讯', helios: '通讯费', keywords: ['话费', '手机', '通讯'] },
-    { business: '培训', helios: '培训费', keywords: ['培训', '课程', '学习'] },
-    { business: '其他', helios: '其他费用', keywords: [] }
-  ];
+  // ─── DOM Elements ─────────────────────────────────────────────────
+  const dom = {
+    viewport: document.getElementById('viewport'),
+    canvas: document.getElementById('canvas3d'),
+    overlay: document.getElementById('viewportOverlay'),
+    dropHint: document.getElementById('dropHint'),
+    btnOpen: document.getElementById('btnOpen'),
+    fileInput: document.getElementById('fileInput'),
+    btnCalibrate: document.getElementById('btnCalibrate'),
+    btnReset: document.getElementById('btnReset'),
+    btnExport: document.getElementById('btnExport'),
+    fileName: document.getElementById('fileName'),
+    calibIndicator: document.getElementById('calibIndicator'),
+    calibStatus: document.getElementById('calibStatus'),
+    coordDisplay: document.getElementById('coordDisplay'),
+    calibPoints: document.getElementById('calibPoints'),
+    pointSize: document.getElementById('pointSize'),
+    pointSizeVal: document.getElementById('pointSizeVal'),
+    colorMode: document.getElementById('colorMode'),
+    uniformColorRow: document.getElementById('uniformColorRow'),
+    uniformColor: document.getElementById('uniformColor'),
+    bgColor: document.getElementById('bgColor'),
+    statVertices: document.getElementById('statVertices'),
+    statBBox: document.getElementById('statBBox'),
+    statusMsg: document.getElementById('statusMsg'),
+    statusCoords: document.getElementById('statusCoords'),
+  };
 
-  /** 从 OCR 全文解析发票/收据常见字段（适配增值税发票等） */
-  function parseInvoiceFromOcrText(text) {
-    if (!text || !text.trim()) return null;
-    const t = text.replace(/\r\n/g, '\n');
-    const out = { amount: '', date: '', merchant: '', item: '' };
-    const amountCandidates = [];
-    const reYuan = /¥\s*([\d,]+\.?\d*)/g;
-    let m;
-    while ((m = reYuan.exec(t)) !== null) amountCandidates.push(m[1].replace(/,/g, ''));
-    const reAmount = /(?:价税合计|小写)[^¥\d]*¥?\s*([\d,]+\.?\d*)/;
-    m = t.match(reAmount);
-    if (m) amountCandidates.push(m[1].replace(/,/g, ''));
-    if (amountCandidates.length) {
-      const nums = amountCandidates.map(s => parseFloat(s)).filter(n => !isNaN(n));
-      if (nums.length) out.amount = Math.max(...nums).toFixed(2);
-    }
-    const dateMatch = t.match(/开票日期\s*[：:]?\s*(\d{4})年?(\d{1,2})月?(\d{1,2})日?/) ||
-      t.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?/);
-    if (dateMatch) {
-      const [, y, mo, d] = dateMatch;
-      out.date = y + '-' + mo.padStart(2, '0') + '-' + d.padStart(2, '0');
-    }
-    const sellerMatch = t.match(/销售方[\s\S]*?名称\s*[：:]?\s*([^\n]+?)(?:\s{2,}|纳税人|$)/) ||
-      t.match(/销售方\s*[：:]?\s*([^\n]+)/);
-    if (sellerMatch) out.merchant = sellerMatch[1].replace(/\s+/g, ' ').trim().slice(0, 50);
-    const itemMatch = t.match(/货物或应税劳务[、\s]*服务名称\s*[：:]?\s*([^\n]+)/) ||
-      t.match(/\*[^*]+\*[^*]*/);
-    if (itemMatch) out.item = (itemMatch[1] || itemMatch[0]).replace(/\s+/g, ' ').trim().slice(0, 80);
-    return out;
+  // ─── Three.js Setup ───────────────────────────────────────────────
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 10000);
+  camera.position.set(0, 0, 5);
+
+  const renderer = new THREE.WebGLRenderer({
+    canvas: dom.canvas,
+    antialias: true,
+    alpha: false,
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setClearColor(0x1a1d23, 1);
+
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.rotateSpeed = 0.8;
+  controls.zoomSpeed = 1.2;
+  controls.panSpeed = 0.6;
+
+  const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+  scene.add(ambientLight);
+
+  const raycaster = new THREE.Raycaster();
+  raycaster.params.Points.threshold = 0.05;
+  const mouse = new THREE.Vector2();
+
+  let originalColors = null;
+
+  // ─── Resize Handling ──────────────────────────────────────────────
+  function resize() {
+    const rect = dom.viewport.getBoundingClientRect();
+    const w = rect.width;
+    const h = rect.height;
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
   }
+  window.addEventListener('resize', resize);
+  requestAnimationFrame(resize);
 
-  /** 将图片压缩到较小尺寸并转为 base64（不含 data URL 前缀） */
-  function fileToBase64(file) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      const reader = new FileReader();
-      reader.onload = () => {
-        img.onload = () => {
-          try {
-            const maxSide = 1600;
-            let { width, height } = img;
-            if (width > maxSide || height > maxSide) {
-              const scale = Math.min(maxSide / width, maxSide / height);
-              width = Math.round(width * scale);
-              height = Math.round(height * scale);
-            }
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(img, 0, 0, width, height);
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-            const base64 = dataUrl.indexOf(',') >= 0 ? dataUrl.split(',')[1] : dataUrl;
-            resolve(base64);
-          } catch (e) {
-            reject(e);
-          }
-        };
-        img.onerror = reject;
-        img.src = reader.result;
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
+  // ─── Animation Loop ───────────────────────────────────────────────
+  function animate() {
+    requestAnimationFrame(animate);
+    controls.update();
+    renderer.render(scene, camera);
+    updateMarkerLabelPositions();
   }
+  animate();
 
-  function withTimeout(promise, ms) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('ocr-timeout')), ms);
-      promise.then(
-        (value) => { clearTimeout(timer); resolve(value); },
-        (err) => { clearTimeout(timer); reject(err); }
-      );
-    });
-  }
+  // ─── PLY Loading ──────────────────────────────────────────────────
+  const loader = new THREE.PLYLoader();
 
-  /** 请求本地代理的百度 OCR（仅当页面与代理同源或已配置 OCR_API_BASE 时可用） */
-  function getOcrApiUrl() {
-    if (typeof window !== 'undefined' && window.OCR_API_BASE) return window.OCR_API_BASE + '/api/ocr';
-    if (typeof location !== 'undefined' && location.origin && location.origin !== 'file://') return location.origin + '/api/ocr';
-    return '';
-  }
+  function loadPLYFile(file) {
+    setStatus('正在加载 ' + file.name + '…');
+    state.fileName = file.name;
+    state.filePath = file.name;
+    dom.fileName.textContent = file.name;
 
-  /** 使用 Tesseract 对单张图片做 OCR，解析后推荐费用类型；优先尝试百度 OCR 代理 */
-  function runOcrOnImage(file, index) {
-    return new Promise((resolve) => {
-      const ocrApiUrl = getOcrApiUrl();
-      const tryBaidu = ocrApiUrl && typeof fetch !== 'undefined';
-
-      function applyParsedText(text) {
-        const parsed = parseInvoiceFromOcrText(text);
-        const hasParsed = parsed && (parsed.amount || parsed.merchant || parsed.item || parsed.date);
-        const recommended = hasParsed
-          ? recommendExpenseType(parsed.item, parsed.merchant, '')
-          : recommendExpenseType(text.slice(0, 100), '', '');
-        resolve({
-          id: 'r-' + Date.now() + '-' + index,
-          file,
-          amount: (parsed && parsed.amount) || '',
-          date: (parsed && parsed.date) || '',
-          merchant: (parsed && parsed.merchant) || '',
-          item: (parsed && parsed.item) ? parsed.item : (text ? text.trim().slice(0, 500) : ''),
-          recommendedBusiness: recommended.business,
-          recommendedHelios: recommended.helios,
-          ocrRawText: text ? text.trim() : '',
-          loading: false
-        });
+    const reader = new FileReader();
+    reader.onload = function (e) {
+      try {
+        const geometry = loader.parse(e.target.result);
+        onGeometryLoaded(geometry);
+        dom.overlay.classList.add('hidden');
+        setStatus('加载完成：' + file.name);
+      } catch (err) {
+        setStatus('加载失败：' + err.message);
+        console.error(err);
       }
+    };
+    reader.onerror = function () {
+      setStatus('文件读取失败');
+    };
+    reader.readAsArrayBuffer(file);
+  }
 
-      function fallbackTesseract() {
-        const hasTesseract = typeof Tesseract !== 'undefined' && Tesseract.recognize;
-        if (!hasTesseract) { resolve(mockOcrResult(file, index)); return; }
-        const url = URL.createObjectURL(file);
-        withTimeout(
-          Tesseract.recognize(url, TESSERACT_LANGS, { logger: () => {} }),
-          OCR_TIMEOUT_MS
-        )
-          .then(({ data: { text } }) => {
-            URL.revokeObjectURL(url);
-            applyParsedText(text);
-          })
-          .catch(() => {
-            URL.revokeObjectURL(url);
-            resolve(mockOcrResult(file, index));
-          });
-      }
+  function onGeometryLoaded(geometry) {
+    clearScene();
+    geometry.computeBoundingBox();
+    geometry.computeVertexNormals();
 
-      if (tryBaidu) {
-        withTimeout(
-          fileToBase64(file)
-            .then((base64) =>
-              fetch(ocrApiUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ image: base64 })
-              })
-            )
-            .then((res) => {
-              if (!res.ok) throw new Error(res.statusText);
-              return res.json();
-            })
-            .then((data) => {
-              if (data.error) throw new Error(data.error);
-              if (data.text != null) {
-                applyParsedText(data.text);
-                return;
-              }
-              throw new Error('无识别结果');
-            }),
-          OCR_TIMEOUT_MS
-        ).catch((err) => {
-          const msg = err && err.message ? err.message : '百度识别失败';
-          console.warn('百度 OCR 失败:', msg);
-          fallbackTesseract();
-        });
+    state.geometry = geometry;
+
+    const hasColor = geometry.hasAttribute('color');
+    if (hasColor) {
+      originalColors = geometry.getAttribute('color').array.slice();
+    } else {
+      originalColors = null;
+    }
+
+    const material = new THREE.PointsMaterial({
+      size: parseFloat(dom.pointSize.value),
+      sizeAttenuation: true,
+      vertexColors: hasColor,
+    });
+
+    if (!hasColor) {
+      material.color.set(dom.uniformColor.value);
+      material.vertexColors = false;
+    }
+
+    const points = new THREE.Points(geometry, material);
+    scene.add(points);
+    state.pointCloud = points;
+
+    fitCameraToObject(geometry.boundingBox);
+    updateStats(geometry);
+    applyColorMode();
+    resetCalibration();
+
+    const threshold = estimatePointThreshold(geometry);
+    raycaster.params.Points.threshold = threshold;
+  }
+
+  function estimatePointThreshold(geometry) {
+    const positions = geometry.getAttribute('position');
+    const count = positions.count;
+    if (count < 2) return 0.05;
+    const bbox = geometry.boundingBox;
+    const size = new THREE.Vector3();
+    bbox.getSize(size);
+    const maxDim = Math.max(size.x, size.y, size.z);
+    return maxDim / Math.pow(count, 1 / 3) * 0.8;
+  }
+
+  function fitCameraToObject(bbox) {
+    const center = new THREE.Vector3();
+    const size = new THREE.Vector3();
+    bbox.getCenter(center);
+    bbox.getSize(size);
+
+    const maxDim = Math.max(size.x, size.y, size.z);
+    const fov = camera.fov * (Math.PI / 180);
+    let distance = maxDim / (2 * Math.tan(fov / 2));
+    distance *= 1.5;
+
+    camera.position.copy(center);
+    camera.position.z += distance;
+    camera.lookAt(center);
+
+    controls.target.copy(center);
+    controls.update();
+
+    camera.near = maxDim * 0.001;
+    camera.far = maxDim * 100;
+    camera.updateProjectionMatrix();
+  }
+
+  function clearScene() {
+    if (state.pointCloud) {
+      scene.remove(state.pointCloud);
+      if (state.pointCloud.geometry) state.pointCloud.geometry.dispose();
+      if (state.pointCloud.material) state.pointCloud.material.dispose();
+      state.pointCloud = null;
+    }
+    state.geometry = null;
+    originalColors = null;
+    clearMarkers();
+  }
+
+  // ─── Stats ────────────────────────────────────────────────────────
+  function updateStats(geometry) {
+    const count = geometry.getAttribute('position').count;
+    dom.statVertices.textContent = count.toLocaleString();
+
+    const bbox = geometry.boundingBox;
+    const size = new THREE.Vector3();
+    bbox.getSize(size);
+    dom.statBBox.textContent =
+      size.x.toFixed(2) + ' × ' + size.y.toFixed(2) + ' × ' + size.z.toFixed(2);
+  }
+
+  // ─── Color Mode ───────────────────────────────────────────────────
+  function applyColorMode() {
+    if (!state.pointCloud || !state.geometry) return;
+    const mode = dom.colorMode.value;
+    const geometry = state.geometry;
+    const material = state.pointCloud.material;
+
+    if (mode === 'original') {
+      if (originalColors) {
+        geometry.setAttribute('color', new THREE.Float32BufferAttribute(originalColors, 3));
+        material.vertexColors = true;
+        material.color.set(0xffffff);
       } else {
-        fallbackTesseract();
+        material.vertexColors = false;
+        material.color.set(dom.uniformColor.value);
       }
-    });
+    } else if (mode === 'height') {
+      applyHeightColors(geometry);
+      material.vertexColors = true;
+      material.color.set(0xffffff);
+    } else if (mode === 'uniform') {
+      material.vertexColors = false;
+      material.color.set(dom.uniformColor.value);
+    }
+    material.needsUpdate = true;
   }
 
-  // 模拟 OCR 结果（Tesseract 不可用或识别失败时回退）
-  function mockOcrResult(file, index) {
-    const samples = [
-      { amount: '268.00', date: '2025-03-10', merchant: '星巴克咖啡', item: '咖啡、简餐', hint: '餐饮' },
-      { amount: '89.50', date: '2025-03-09', merchant: '某某文具店', item: '笔记本、签字笔', hint: '办公' },
-      { amount: '156.00', date: '2025-03-08', merchant: '滴滴出行', item: '出租车费', hint: '交通' },
-      { amount: '520.00', date: '2025-03-07', merchant: '某某酒楼', item: '招待客户用餐', hint: '招待' },
-      { amount: '1280.00', date: '2025-03-06', merchant: '某某酒店', item: '住宿费', hint: '出差' }
+  function applyHeightColors(geometry) {
+    const positions = geometry.getAttribute('position');
+    const count = positions.count;
+    const colors = new Float32Array(count * 3);
+    const bbox = geometry.boundingBox;
+    const minY = bbox.min.y;
+    const rangeY = bbox.max.y - bbox.min.y || 1;
+
+    for (let i = 0; i < count; i++) {
+      const t = (positions.getY(i) - minY) / rangeY;
+      const c = heightToColor(t);
+      colors[i * 3] = c.r;
+      colors[i * 3 + 1] = c.g;
+      colors[i * 3 + 2] = c.b;
+    }
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  }
+
+  function heightToColor(t) {
+    const stops = [
+      { t: 0.0, r: 0.0, g: 0.0, b: 0.5 },
+      { t: 0.25, r: 0.0, g: 0.5, b: 1.0 },
+      { t: 0.5, r: 0.0, g: 1.0, b: 0.0 },
+      { t: 0.75, r: 1.0, g: 1.0, b: 0.0 },
+      { t: 1.0, r: 1.0, g: 0.0, b: 0.0 },
     ];
-    const s = samples[index % samples.length];
-    const recommended = recommendExpenseType(s.item, s.merchant, s.hint);
+    let i = 0;
+    for (; i < stops.length - 1; i++) {
+      if (t <= stops[i + 1].t) break;
+    }
+    const s0 = stops[i];
+    const s1 = stops[Math.min(i + 1, stops.length - 1)];
+    const f = (t - s0.t) / (s1.t - s0.t || 1);
     return {
-      id: 'r-' + Date.now() + '-' + index,
-      file,
-      amount: s.amount,
-      date: s.date,
-      merchant: s.merchant,
-      item: s.item,
-      recommendedBusiness: recommended.business,
-      recommendedHelios: recommended.helios,
-      ocrRawText: '',
-      loading: false
+      r: s0.r + (s1.r - s0.r) * f,
+      g: s0.g + (s1.g - s0.g) * f,
+      b: s0.b + (s1.b - s0.b) * f,
     };
   }
 
-  function recommendExpenseType(item, merchant, hint) {
-    const text = (item + ' ' + merchant + ' ' + (hint || '')).toLowerCase();
-    for (const row of EXPENSE_TYPE_MAP) {
-      for (const kw of row.keywords) {
-        if (text.includes(kw)) return { business: row.business, helios: row.helios };
+  // ─── Background ───────────────────────────────────────────────────
+  function applyBackground() {
+    const mode = dom.bgColor.value;
+    if (mode === 'dark') {
+      renderer.setClearColor(0x1a1d23, 1);
+    } else if (mode === 'light') {
+      renderer.setClearColor(0xe8eaed, 1);
+    } else if (mode === 'gradient') {
+      renderer.setClearColor(0x2c3e50, 1);
+    }
+  }
+
+  // ─── Point Picking ────────────────────────────────────────────────
+  function onCanvasClick(event) {
+    if (!state.pointCloud) return;
+
+    if (controls._isDragging) return;
+
+    const rect = dom.viewport.getBoundingClientRect();
+    mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+    raycaster.setFromCamera(mouse, camera);
+    const intersects = raycaster.intersectObject(state.pointCloud);
+
+    if (intersects.length > 0) {
+      const point = intersects[0].point;
+      state.lastClickedCoord = { x: point.x, y: point.y, z: point.z };
+      updateCoordDisplay(point);
+      dom.statusCoords.textContent =
+        'X: ' + point.x.toFixed(4) + '  Y: ' + point.y.toFixed(4) + '  Z: ' + point.z.toFixed(4);
+
+      if (state.calibrationMode && state.currentCalibIndex < 4) {
+        addCalibrationPoint(point);
       }
     }
-    return { business: '其他', helios: '其他费用' };
   }
 
-  let state = {
-    files: [],
-    results: []
-  };
+  let mouseDownPos = { x: 0, y: 0 };
+  dom.canvas.addEventListener('mousedown', function (e) {
+    mouseDownPos = { x: e.clientX, y: e.clientY };
+  });
+  dom.canvas.addEventListener('mouseup', function (e) {
+    const dx = e.clientX - mouseDownPos.x;
+    const dy = e.clientY - mouseDownPos.y;
+    if (Math.sqrt(dx * dx + dy * dy) < 5) {
+      onCanvasClick(e);
+    }
+  });
 
-  const uploadZone = document.getElementById('uploadZone');
-  const fileInput = document.getElementById('fileInput');
-  const uploadPlaceholder = document.getElementById('uploadPlaceholder');
-  const previewList = document.getElementById('previewList');
-  const resultSection = document.getElementById('resultSection');
-  const resultCards = document.getElementById('resultCards');
-  const btnConfirm = document.getElementById('btnConfirm');
-  const btnExport = document.getElementById('btnExport');
-  const exportSection = document.getElementById('exportSection');
-  const exportContent = document.getElementById('exportContent');
-  const btnCopy = document.getElementById('btnCopy');
-  const uploadCountEl = document.getElementById('uploadCount');
-  const resultCountEl = document.getElementById('resultCount');
-  const ocrStatusEl = document.getElementById('ocrStatus');
+  function updateCoordDisplay(point) {
+    dom.coordDisplay.innerHTML =
+      '<div class="coord-row"><span class="coord-label">X</span><span class="coord-value x">' +
+      point.x.toFixed(6) + '</span></div>' +
+      '<div class="coord-row"><span class="coord-label">Y</span><span class="coord-value y">' +
+      point.y.toFixed(6) + '</span></div>' +
+      '<div class="coord-row"><span class="coord-label">Z</span><span class="coord-value z">' +
+      point.z.toFixed(6) + '</span></div>';
+  }
 
-  function updateOcrStatus() {
-    if (!ocrStatusEl) return;
-    const apiUrl = getOcrApiUrl();
-    if (apiUrl) {
-      ocrStatusEl.textContent = '已接入百度 OCR：放入图片即可自动识别';
-      ocrStatusEl.classList.remove('ocr-status-offline');
+  // ─── Calibration Mode ─────────────────────────────────────────────
+  function toggleCalibrationMode() {
+    state.calibrationMode = !state.calibrationMode;
+    dom.btnCalibrate.classList.toggle('active', state.calibrationMode);
+
+    if (state.calibrationMode) {
+      dom.calibIndicator.classList.remove('hidden');
+      dom.calibIndicator.classList.remove('done');
+      updateCalibStatus();
+      setStatus('标定模式已开启，请按顺序点击 4 个点');
+      dom.canvas.style.cursor = 'crosshair';
     } else {
-      ocrStatusEl.textContent = '请通过 http://localhost:3000 打开本页并确保已运行 run.bat，即可使用百度 OCR 识别';
-      ocrStatusEl.classList.add('ocr-status-offline');
+      dom.calibIndicator.classList.add('hidden');
+      setStatus('标定模式已关闭');
+      dom.canvas.style.cursor = '';
+    }
+    updateCalibPointsUI();
+  }
+
+  function addCalibrationPoint(point) {
+    const idx = state.currentCalibIndex;
+    state.calibrationPoints[idx] = { x: point.x, y: point.y, z: point.z };
+    state.currentCalibIndex++;
+
+    addMarkerToScene(point, idx);
+    updateCalibPointsUI();
+    updateCalibStatus();
+    dom.btnReset.disabled = false;
+
+    if (state.currentCalibIndex >= 4) {
+      dom.calibIndicator.classList.add('done');
+      dom.calibStatus.textContent = '4 个点已选完，可导出 JSON';
+      dom.btnExport.disabled = false;
+      setStatus('4 个标定点已选完，可导出 JSON 或重置重选');
     }
   }
 
-  function updateUploadCount() {
-    const n = state.files.length;
-    if (!uploadCountEl) return;
-    if (n === 0) {
-      uploadCountEl.classList.add('hidden');
-      uploadCountEl.textContent = '';
-    } else {
-      uploadCountEl.classList.remove('hidden');
-      uploadCountEl.textContent = '已上传 ' + n + ' 张图片，支持批量识别';
+  function updateCalibStatus() {
+    if (state.currentCalibIndex < 4) {
+      const next = state.currentCalibIndex + 1;
+      dom.calibStatus.textContent =
+        '标定模式：请点击第 ' + next + ' 个点（' + state.currentCalibIndex + '/4）';
     }
   }
 
-  function updateResultCount() {
-    const n = state.results.length;
-    if (!resultCountEl) return;
-    if (n === 0) {
-      resultCountEl.classList.add('hidden');
-      resultCountEl.textContent = '';
-    } else {
-      resultCountEl.classList.remove('hidden');
-      resultCountEl.textContent = '（共 ' + n + ' 张）';
+  function updateCalibPointsUI() {
+    for (let i = 0; i < 4; i++) {
+      const el = document.querySelector('.calib-point[data-index="' + i + '"]');
+      const coordEl = document.getElementById('calibPt' + i);
+      const pt = state.calibrationPoints[i];
+
+      el.classList.remove('active', 'filled');
+      if (pt) {
+        el.classList.add('filled');
+        coordEl.textContent =
+          pt.x.toFixed(3) + ', ' + pt.y.toFixed(3) + ', ' + pt.z.toFixed(3);
+      } else if (state.calibrationMode && i === state.currentCalibIndex) {
+        el.classList.add('active');
+        coordEl.textContent = '等待选择…';
+      } else {
+        coordEl.textContent = '未选择';
+      }
     }
   }
 
-  function addFiles(files) {
-    const list = Array.from(files).filter(f => f.type.startsWith('image/'));
-    if (!list.length) return;
-    state.files = state.files.concat(list);
-    renderPreviews();
-    runOcr();
-  }
-
-  function removeFile(index) {
-    state.files.splice(index, 1);
-    state.results.splice(index, 1);
-    renderPreviews();
-    updateUploadCount();
-    if (state.results.length) {
-      renderResults();
-      updateResultCount();
-    } else {
-      resultSection.classList.add('hidden');
+  function resetCalibration() {
+    state.calibrationPoints = [null, null, null, null];
+    state.currentCalibIndex = 0;
+    dom.btnExport.disabled = true;
+    dom.btnReset.disabled = true;
+    clearMarkers();
+    updateCalibPointsUI();
+    if (state.calibrationMode) {
+      dom.calibIndicator.classList.remove('done');
+      updateCalibStatus();
     }
+    setStatus('已重置标定点');
   }
 
-  function renderPreviews() {
-    previewList.innerHTML = '';
-    state.files.forEach((file, i) => {
-      const div = document.createElement('div');
-      div.className = 'preview-item';
-      const img = document.createElement('img');
-      img.src = URL.createObjectURL(file);
-      img.alt = file.name;
-      const remove = document.createElement('button');
-      remove.type = 'button';
-      remove.className = 'remove';
-      remove.textContent = '×';
-      remove.setAttribute('aria-label', '移除');
-      remove.onclick = () => removeFile(i);
-      div.appendChild(img);
-      div.appendChild(remove);
-      previewList.appendChild(div);
+  // ─── 3D Markers ───────────────────────────────────────────────────
+  const markerColors = [0xe8544e, 0x4caf50, 0x4a90d9, 0xff9800];
+
+  function addMarkerToScene(point, index) {
+    const sphereGeo = new THREE.SphereGeometry(getMarkerSize(), 16, 16);
+    const sphereMat = new THREE.MeshBasicMaterial({ color: markerColors[index] });
+    const sphere = new THREE.Mesh(sphereGeo, sphereMat);
+    sphere.position.copy(point);
+    scene.add(sphere);
+    state.markers.push(sphere);
+
+    const label = document.createElement('div');
+    label.className = 'point-marker-label';
+    label.textContent = String(index);
+    label.style.background = '#' + markerColors[index].toString(16).padStart(6, '0');
+    dom.viewport.appendChild(label);
+    state.markerLabels.push(label);
+  }
+
+  function getMarkerSize() {
+    if (!state.geometry || !state.geometry.boundingBox) return 0.05;
+    const size = new THREE.Vector3();
+    state.geometry.boundingBox.getSize(size);
+    return Math.max(size.x, size.y, size.z) * 0.008;
+  }
+
+  function clearMarkers() {
+    state.markers.forEach(function (m) {
+      scene.remove(m);
+      m.geometry.dispose();
+      m.material.dispose();
     });
-    updateUploadCount();
+    state.markers = [];
+    state.markerLabels.forEach(function (l) {
+      if (l.parentElement) l.parentElement.removeChild(l);
+    });
+    state.markerLabels = [];
   }
 
-  function runOcr() {
-    const n = state.files.length;
-    // 先为新增的图片占位（loading），并立即渲染
-    for (let i = state.results.length; i < n; i++) {
-      state.results[i] = {
-        id: 'r-loading-' + i,
-        file: state.files[i],
-        amount: '',
-        date: '',
-        merchant: '',
-        item: '',
-        recommendedBusiness: '其他',
-        recommendedHelios: '其他费用',
-        ocrRawText: '',
-        loading: true
+  function updateMarkerLabelPositions() {
+    const rect = dom.viewport.getBoundingClientRect();
+    for (let i = 0; i < state.markers.length; i++) {
+      const marker = state.markers[i];
+      const label = state.markerLabels[i];
+      if (!marker || !label) continue;
+
+      const pos = marker.position.clone();
+      pos.project(camera);
+
+      const x = (pos.x * 0.5 + 0.5) * rect.width;
+      const y = (-pos.y * 0.5 + 0.5) * rect.height;
+
+      if (pos.z > 1) {
+        label.style.display = 'none';
+      } else {
+        label.style.display = '';
+        label.style.left = x + 'px';
+        label.style.top = y + 'px';
+      }
+    }
+  }
+
+  // ─── JSON Export ──────────────────────────────────────────────────
+  function exportJSON() {
+    const allFilled = state.calibrationPoints.every(function (p) { return p !== null; });
+    if (!allFilled) {
+      alert('请先选择 4 个标定点');
+      return;
+    }
+
+    const jsonData = buildJsonData();
+    showExportModal(jsonData);
+  }
+
+  function buildJsonData() {
+    const points = {};
+    for (let i = 0; i < 4; i++) {
+      const p = state.calibrationPoints[i];
+      points[String(i)] = {
+        x: parseFloat(p.x.toFixed(6)),
+        y: parseFloat(p.y.toFixed(6)),
+        z: parseFloat(p.z.toFixed(6)),
       };
     }
-    renderResults();
-    resultSection.classList.remove('hidden');
-    updateUploadCount();
-    // 异步对每张新图执行 OCR，完成后再渲染
-    for (let i = 0; i < n; i++) {
-      if (state.results[i].loading) {
-        runOcrOnImage(state.files[i], i).then((result) => {
-          state.results[i] = result;
-          renderResults();
-          updateResultCount();
-        });
-      }
-    }
+    var data = {};
+    data[state.filePath] = points;
+    return data;
   }
 
-  function renderResults() {
-    resultCards.innerHTML = '';
-    const options = EXPENSE_TYPE_MAP.map(r => `<option value="${r.helios}" data-business="${r.business}">${r.business} → ${r.helios}</option>`).join('');
+  function showExportModal(jsonData) {
+    var existing = document.getElementById('exportModal');
+    if (existing) existing.parentElement.removeChild(existing);
 
-    state.results.forEach((r, i) => {
-      const card = document.createElement('div');
-      card.className = 'result-card' + (r.loading ? ' ocr-loading' : '');
-      card.dataset.index = i;
-      const selectedOpt = EXPENSE_TYPE_MAP.find(x => x.helios === r.recommendedHelios);
-      const currentBusiness = selectedOpt ? selectedOpt.business : r.recommendedBusiness;
-      const loadingHint = r.loading ? '<p class="ocr-loading-label">正在识别该张图片…</p>' : '';
-      const ocrRawHtml = r.loading
-        ? ''
-        : `<div class="ocr-raw-block">
-            <label>OCR 识别原文</label>
-            <textarea class="ocr-raw-text" data-field="ocrRawText" rows="4" placeholder="识别结果将显示在此处">${escapeHtml(r.ocrRawText || '')}</textarea>
-          </div>`;
-      card.innerHTML = `
-        <h3>收据 ${i + 1} ${r.file && r.file.name ? ' · ' + r.file.name : ''}</h3>
-        ${loadingHint}
-        <div class="fields">
-          <div class="field">
-            <label>金额</label>
-            <input type="text" data-field="amount" value="${escapeHtml(r.amount)}" ${r.loading ? 'readonly' : ''} />
-          </div>
-          <div class="field">
-            <label>日期</label>
-            <input type="text" data-field="date" value="${escapeHtml(r.date)}" ${r.loading ? 'readonly' : ''} />
-          </div>
-          <div class="field">
-            <label>商户</label>
-            <input type="text" data-field="merchant" value="${escapeHtml(r.merchant)}" ${r.loading ? 'readonly' : ''} />
-          </div>
-          <div class="field">
-            <label>品名/事由</label>
-            <input type="text" data-field="item" value="${escapeHtml(r.item)}" ${r.loading ? 'readonly' : ''} />
-          </div>
-        </div>
-        ${ocrRawHtml}
-        <div class="expense-type-row">
-          <div class="field">
-            <label>费用类型（业务语言 → Helios）</label>
-            <select data-field="heliosType">${options}</select>
-            <span class="recommend-tag">推荐</span>
-          </div>
-        </div>
-      `;
-      const select = card.querySelector('select[data-field="heliosType"]');
-      select.value = r.recommendedHelios;
-      if (!r.loading) {
-        card.querySelectorAll('input, select, textarea').forEach(el => {
-          el.addEventListener('change', () => syncResultFromCard(card));
-          el.addEventListener('input', () => syncResultFromCard(card));
-        });
-      }
-      resultCards.appendChild(card);
+    var backdrop = document.createElement('div');
+    backdrop.id = 'exportModal';
+    backdrop.className = 'modal-backdrop';
+
+    var jsonStr = JSON.stringify(jsonData, null, 4);
+
+    backdrop.innerHTML =
+      '<div class="modal">' +
+      '  <h2>导出标定结果 (JSON)</h2>' +
+      '  <div class="modal-options">' +
+      '    <label class="modal-option"><input type="radio" name="exportMode" value="new" checked /> 新建 JSON 文件</label>' +
+      '    <label class="modal-option"><input type="radio" name="exportMode" value="append" /> 追加到已有 JSON 文件</label>' +
+      '  </div>' +
+      '  <div id="appendFileRow" style="display:none; margin-bottom: 16px;">' +
+      '    <input type="file" id="appendFileInput" accept=".json" style="font-size:13px;color:var(--text);" />' +
+      '    <p style="font-size:12px;color:var(--text-muted);margin-top:4px;">选择已有的 JSON 文件，当前 PLY 的数据将追加/更新到其中</p>' +
+      '  </div>' +
+      '  <div class="modal-json-preview" id="jsonPreview">' + escapeHtml(jsonStr) + '</div>' +
+      '  <div class="modal-actions">' +
+      '    <button class="btn" id="modalCancel">取消</button>' +
+      '    <button class="btn btn-primary" id="modalDownload">下载 JSON</button>' +
+      '  </div>' +
+      '</div>';
+
+    document.body.appendChild(backdrop);
+
+    var appendRow = document.getElementById('appendFileRow');
+    var appendInput = document.getElementById('appendFileInput');
+    var preview = document.getElementById('jsonPreview');
+
+    backdrop.querySelectorAll('input[name="exportMode"]').forEach(function (radio) {
+      radio.addEventListener('change', function () {
+        if (radio.value === 'append') {
+          appendRow.style.display = '';
+        } else {
+          appendRow.style.display = 'none';
+          preview.textContent = JSON.stringify(jsonData, null, 4);
+        }
+      });
     });
-    updateResultCount();
-  }
 
-  function syncResultFromCard(card) {
-    const i = parseInt(card.dataset.index, 10);
-    const r = state.results[i];
-    if (!r) return;
-    card.querySelectorAll('[data-field]').forEach(el => {
-      const field = el.dataset.field;
-      if (el.tagName === 'SELECT') r.recommendedHelios = el.value;
-      else r[field] = el.value;
+    appendInput.addEventListener('change', function () {
+      if (!appendInput.files.length) return;
+      var fr = new FileReader();
+      fr.onload = function (ev) {
+        try {
+          var existingData = JSON.parse(ev.target.result);
+          Object.keys(jsonData).forEach(function (key) {
+            existingData[key] = jsonData[key];
+          });
+          preview.textContent = JSON.stringify(existingData, null, 4);
+        } catch (e) {
+          alert('无法解析所选 JSON 文件：' + e.message);
+        }
+      };
+      fr.readAsText(appendInput.files[0]);
+    });
+
+    document.getElementById('modalCancel').addEventListener('click', function () {
+      backdrop.parentElement.removeChild(backdrop);
+    });
+
+    backdrop.addEventListener('click', function (e) {
+      if (e.target === backdrop) backdrop.parentElement.removeChild(backdrop);
+    });
+
+    document.getElementById('modalDownload').addEventListener('click', function () {
+      var content = preview.textContent;
+      downloadJSON(content, 'ball_roi_ring.json');
+      backdrop.parentElement.removeChild(backdrop);
+      setStatus('JSON 已下载');
     });
   }
 
-  function escapeHtml(s) {
-    const div = document.createElement('div');
-    div.textContent = s;
+  function downloadJSON(jsonStr, filename) {
+    var blob = new Blob([jsonStr], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  function escapeHtml(str) {
+    var div = document.createElement('div');
+    div.textContent = str;
     return div.innerHTML;
   }
 
-  function gatherConfirmedData() {
-    resultCards.querySelectorAll('.result-card').forEach(card => syncResultFromCard(card));
-    return state.results.map(r => ({
-      金额: r.amount,
-      日期: r.date,
-      商户: r.merchant,
-      品名事由: r.item,
-      Helios费用类型: r.recommendedHelios
-    }));
+  // ─── Utility ──────────────────────────────────────────────────────
+  function setStatus(msg) {
+    dom.statusMsg.textContent = msg;
   }
 
-  function buildPreFillText(data) {
-    const header = ['日期', '商户', '品名事由', '金额', 'Helios费用类型'].join('\t');
-    const rows = data.map(row => [row.日期, row.商户, row.品名事由, row.金额, row.Helios费用类型].join('\t'));
-    return [header].concat(rows).join('\n');
-  }
+  // ─── Event Bindings ───────────────────────────────────────────────
+  dom.btnOpen.addEventListener('click', function () { dom.fileInput.click(); });
 
-  btnConfirm.addEventListener('click', () => {
-    const data = gatherConfirmedData();
-    const text = buildPreFillText(data);
-    exportContent.textContent = '【已确认，可写入 Helios】\n\n' + text;
-    exportSection.classList.remove('hidden');
-    exportSection.scrollIntoView({ behavior: 'smooth' });
-    alert('已确认。实际环境中将调用 Helios API 写入；本演示仅展示预填数据。');
+  dom.fileInput.addEventListener('change', function () {
+    if (dom.fileInput.files.length > 0) {
+      loadPLYFile(dom.fileInput.files[0]);
+    }
+    dom.fileInput.value = '';
   });
 
-  btnExport.addEventListener('click', () => {
-    const data = gatherConfirmedData();
-    exportContent.textContent = buildPreFillText(data);
-    exportSection.classList.remove('hidden');
-    exportSection.scrollIntoView({ behavior: 'smooth' });
+  dom.btnCalibrate.addEventListener('click', function () {
+    if (!state.pointCloud) {
+      alert('请先加载 PLY 点云文件');
+      return;
+    }
+    toggleCalibrationMode();
   });
 
-  btnCopy.addEventListener('click', () => {
-    const text = exportContent.textContent;
-    navigator.clipboard.writeText(text).then(() => {
-      btnCopy.textContent = '已复制';
-      setTimeout(() => { btnCopy.textContent = '复制到剪贴板'; }, 2000);
-    }).catch(() => alert('复制失败，请手动选择复制。'));
+  dom.btnReset.addEventListener('click', resetCalibration);
+  dom.btnExport.addEventListener('click', exportJSON);
+
+  dom.pointSize.addEventListener('input', function () {
+    dom.pointSizeVal.textContent = dom.pointSize.value;
+    if (state.pointCloud) {
+      state.pointCloud.material.size = parseFloat(dom.pointSize.value);
+    }
   });
 
-  uploadZone.addEventListener('click', () => fileInput.click());
-  uploadZone.addEventListener('dragover', (e) => { e.preventDefault(); uploadZone.classList.add('dragover'); });
-  uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('dragover'));
-  uploadZone.addEventListener('drop', (e) => {
+  dom.colorMode.addEventListener('change', function () {
+    dom.uniformColorRow.style.display =
+      dom.colorMode.value === 'uniform' ? '' : 'none';
+    applyColorMode();
+  });
+
+  dom.uniformColor.addEventListener('input', function () {
+    applyColorMode();
+  });
+
+  dom.bgColor.addEventListener('change', applyBackground);
+
+  // Drag & drop PLY file onto viewport
+  dom.viewport.addEventListener('dragover', function (e) {
     e.preventDefault();
-    uploadZone.classList.remove('dragover');
-    addFiles(e.dataTransfer.files);
-  });
-  fileInput.addEventListener('change', () => {
-    addFiles(fileInput.files);
-    fileInput.value = '';
+    e.stopPropagation();
+    dom.viewport.classList.add('dragover');
   });
 
-  // 粘贴图片：放入图片即可识别（百度 OCR）
-  document.addEventListener('paste', (e) => {
-    const items = e.clipboardData && e.clipboardData.items;
-    if (!items) return;
-    const files = [];
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].type.indexOf('image') !== -1) {
-        const file = items[i].getAsFile();
-        if (file) files.push(file);
+  dom.viewport.addEventListener('dragleave', function (e) {
+    e.preventDefault();
+    dom.viewport.classList.remove('dragover');
+  });
+
+  dom.viewport.addEventListener('drop', function (e) {
+    e.preventDefault();
+    e.stopPropagation();
+    dom.viewport.classList.remove('dragover');
+    var files = e.dataTransfer.files;
+    for (var i = 0; i < files.length; i++) {
+      if (files[i].name.toLowerCase().endsWith('.ply')) {
+        loadPLYFile(files[i]);
+        return;
       }
     }
-    if (files.length) {
-      e.preventDefault();
-      addFiles(files);
+    setStatus('请拖入 .ply 格式的文件');
+  });
+
+  // Keyboard shortcuts
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      if (state.calibrationMode) toggleCalibrationMode();
+      var modal = document.getElementById('exportModal');
+      if (modal) modal.parentElement.removeChild(modal);
     }
   });
 
-  updateOcrStatus();
+  setStatus('就绪 — 打开或拖入 PLY 文件开始');
 })();
